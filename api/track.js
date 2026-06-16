@@ -2,6 +2,19 @@ function firstHeaderValue(value) {
   return value?.split(',')[0]?.trim() || null;
 }
 
+function headerValue(headers, name) {
+  return headers[name] || headers[name.toLowerCase()] || null;
+}
+
+function getVisitorIp(headers) {
+  return firstHeaderValue(headerValue(headers, 'x-forwarded-for'))
+    || firstHeaderValue(headerValue(headers, 'x-real-ip'))
+    || firstHeaderValue(headerValue(headers, 'x-vercel-forwarded-for'))
+    || firstHeaderValue(headerValue(headers, 'cf-connecting-ip'))
+    || firstHeaderValue(headerValue(headers, 'true-client-ip'))
+    || null;
+}
+
 function isInternalRequest(userAgent) {
   const agent = userAgent.toLowerCase();
   return agent.startsWith('vercel-') || agent.includes('vercel-favicon');
@@ -33,6 +46,14 @@ async function getGeoData(ip) {
           source: 'ipwho.is',
         };
       }
+      console.log('GEO_API_EMPTY ipwho.is:', {
+        success: data.success,
+        message: data.message || 'no message',
+        city: data.city || 'unknown',
+        country: data.country || data.country_code || 'unknown',
+      });
+    } else {
+      console.log('GEO_API_ERROR ipwho.is:', res.status, res.statusText);
     }
   } catch (e) {
     console.log('GEO_API_ERROR ipwho.is:', e.message);
@@ -54,9 +75,75 @@ async function getGeoData(ip) {
           source: 'ipapi.co',
         };
       }
+      console.log('GEO_API_EMPTY ipapi.co:', {
+        reason: data.reason || data.error || 'no city',
+        city: data.city || 'unknown',
+        country: data.country_name || data.country || 'unknown',
+      });
+    } else {
+      console.log('GEO_API_ERROR ipapi.co:', res.status, res.statusText);
     }
   } catch (e) {
     console.log('GEO_API_ERROR ipapi.co:', e.message);
+  }
+
+  try {
+    const res = await fetchWithTimeout(`https://ipinfo.io/${ip}/json`, 3000);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.city) {
+        const [lat = 'unknown', lon = 'unknown'] = (data.loc || '').split(',');
+        return {
+          city: data.city,
+          region: data.region || 'unknown',
+          country: data.country || 'unknown',
+          isp: data.org || 'unknown',
+          timezone: data.timezone || 'unknown',
+          lat,
+          lon,
+          source: 'ipinfo.io',
+        };
+      }
+      console.log('GEO_API_EMPTY ipinfo.io:', {
+        bogon: data.bogon || false,
+        city: data.city || 'unknown',
+        country: data.country || 'unknown',
+      });
+    } else {
+      console.log('GEO_API_ERROR ipinfo.io:', res.status, res.statusText);
+    }
+  } catch (e) {
+    console.log('GEO_API_ERROR ipinfo.io:', e.message);
+  }
+
+  try {
+    const fields = 'status,message,country,regionName,city,isp,timezone,lat,lon,query';
+    const res = await fetchWithTimeout(`http://ip-api.com/json/${ip}?fields=${fields}`, 3000);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.status === 'success' && data.city) {
+        return {
+          city: data.city,
+          region: data.regionName || 'unknown',
+          country: data.country || 'unknown',
+          isp: data.isp || 'unknown',
+          timezone: data.timezone || 'unknown',
+          lat: data.lat,
+          lon: data.lon,
+          source: 'ip-api.com',
+        };
+      }
+      console.log('GEO_API_EMPTY ip-api.com:', {
+        status: data.status || 'unknown',
+        message: data.message || 'no message',
+        city: data.city || 'unknown',
+        country: data.country || 'unknown',
+      });
+    } else {
+      console.log('GEO_API_ERROR ip-api.com:', res.status, res.statusText);
+    }
+  } catch (e) {
+    console.log('GEO_API_ERROR ip-api.com:', e.message);
   }
 
   return null;
@@ -70,7 +157,7 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  const ip = firstHeaderValue(req.headers['x-forwarded-for']);
+  const ip = getVisitorIp(req.headers);
   const path = req.headers.referer || req.url || 'unknown';
   const vercelRequestId = req.headers['x-vercel-id'] || 'unknown';
   const time = new Date().toISOString();
