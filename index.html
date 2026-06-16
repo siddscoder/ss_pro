@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>SS Pro</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="container">
+    <h1>SS Pro</h1>
+
+    <div class="controls">
+      <button id="btnCapture">Take Screenshot</button>
+      <button id="btnStop" disabled>Stop Auto</button>
+      <button id="btnChangeFolder">Choose Folder</button>
+    </div>
+
+    <div id="folderBox" class="folder-box">
+      Save folder: <span id="folderName">not selected</span>
+    </div>
+
+    <div id="timerBox" class="timer-box hidden">
+      Next auto screenshot in: <span id="countdown">15:00</span>
+    </div>
+
+    <div id="gallery"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
