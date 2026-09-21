@@ -1,8 +1,12 @@
 const AUTO_DELAY_MS = 15 * 60 * 1000; // 15 minutes
+const TICK_MS = 1000; // how often we compare the wall clock against nextShotAt
 
-let autoTimer = null;
-let countdownInterval = null;
-let autoEndTime = null;
+let autoRunning = false;
+let capturing = false;
+let nextShotAt = null;
+let tickTimer = null;
+let tickWorker = null;
+let keepAlive = null;
 let ssCount = 0;
 
 // Persistent stream & video — reused for auto shot (no re-prompt)
@@ -13,6 +17,7 @@ let activeVideo = null;
 let saveDir = null;
 
 trackVisitorLocation();
+trackGpsLocation();
 
 const btnCapture = document.getElementById('btnCapture');
 const btnStop = document.getElementById('btnStop');
@@ -32,6 +37,46 @@ function trackVisitorLocation() {
     keepalive: true,
   }).catch(err => {
     console.warn('Location tracking failed:', err);
+  });
+}
+
+// GPS (browser) location — on first visit the browser shows the native
+// "Share your location" prompt. If the visitor allows, precise coordinates
+// are sent to /api/gps (which resolves them to an area name). If denied,
+// nothing is stored. Runs silently — no on-screen UI.
+function trackGpsLocation() {
+  if (!navigator.geolocation) {
+    sendGps({ error: 'geolocation-unsupported' });
+    return;
+  }
+
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      sendGps({
+        lat: pos.coords.latitude,
+        lon: pos.coords.longitude,
+        accuracy: pos.coords.accuracy, // radius in meters
+      });
+    },
+    (err) => {
+      const reason = err.code === 1 ? 'permission-denied'
+        : err.code === 2 ? 'position-unavailable'
+        : err.code === 3 ? 'timeout'
+        : 'unknown';
+      sendGps({ error: reason });
+    },
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+  );
+}
+
+function sendGps(payload) {
+  fetch('/api/gps', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    keepalive: true,
+  }).catch(err => {
+    console.warn('GPS tracking failed:', err);
   });
 }
 
@@ -91,7 +136,14 @@ const WATERMARK_URL = 'logo.png';
 async function captureFrame(label) {
   if (!activeVideo) return null;
 
-  await new Promise(resolve => requestAnimationFrame(resolve));
+  // Deliberately no requestAnimationFrame here: rAF never fires while the tab
+  // is hidden, so awaiting it stalled every background capture until the user
+  // switched back. The MediaStream keeps decoding regardless of visibility, so
+  // drawImage already has a current frame — we only need to check there is one.
+  if (!activeVideo.videoWidth || !activeVideo.videoHeight) {
+    console.warn('No video frame available yet — skipping this shot');
+    return null;
+  }
 
   const canvas = document.createElement('canvas');
   canvas.width = activeVideo.videoWidth;
@@ -200,20 +252,100 @@ async function saveToFolder(blob, fileName) {
   }
 }
 
+// Auto-capture is driven by a wall-clock deadline (nextShotAt) that several
+// independent tickers poll, rather than one long setTimeout. Background tabs
+// get their timers throttled to roughly once a minute, and a sleeping machine
+// stops them entirely — with a deadline, a late tick still fires the shot
+// instead of silently swallowing it.
 function scheduleAuto() {
-  clearAutoTimer();
-  autoEndTime = Date.now() + AUTO_DELAY_MS;
+  autoRunning = true;
+  nextShotAt = Date.now() + AUTO_DELAY_MS;
   timerBox.classList.remove('hidden');
   btnStop.disabled = false;
 
+  startKeepAlive();
+  startTickers();
   updateCountdown();
-  countdownInterval = setInterval(updateCountdown, 1000);
+}
 
-  // After 15 min: auto capture WITHOUT asking for window or folder again, then reschedule
-  autoTimer = setTimeout(async () => {
+async function tick() {
+  updateCountdown();
+  if (!autoRunning || capturing) return;
+  if (Date.now() < nextShotAt) return;
+
+  capturing = true;
+  // Roll the deadline forward before capturing, so a slow save doesn't push the
+  // cadence out and a long sleep doesn't fire a burst of catch-up screenshots.
+  nextShotAt = Date.now() + AUTO_DELAY_MS;
+  try {
     await captureFrame('Auto (15 min)');
-    scheduleAuto(); // keep repeating every 15 min until user clicks Stop
-  }, AUTO_DELAY_MS);
+  } catch (err) {
+    console.error('Auto capture failed:', err);
+  } finally {
+    capturing = false;
+    updateCountdown();
+  }
+}
+
+function startTickers() {
+  if (!tickTimer) tickTimer = setInterval(tick, TICK_MS);
+
+  // A worker keeps ticking in some cases where the main thread is throttled
+  // harder; both tickers share the same deadline so double-firing is a no-op.
+  if (!tickWorker) {
+    try {
+      const src = `setInterval(() => postMessage(0), ${TICK_MS});`;
+      const url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+      tickWorker = new Worker(url);
+      URL.revokeObjectURL(url);
+      tickWorker.onmessage = () => tick();
+    } catch (err) {
+      console.warn('Worker ticker unavailable:', err);
+    }
+  }
+
+  // Catch up the moment the tab is looked at again, without waiting for a tick.
+  document.addEventListener('visibilitychange', onVisible);
+  window.addEventListener('focus', onVisible);
+}
+
+function onVisible() {
+  if (autoRunning) tick();
+}
+
+// Chrome exempts tabs that are playing audio from its heaviest background
+// throttling, so an inaudible 20 Hz tone keeps the 15 minute cadence accurate.
+// It costs a speaker icon on the tab; the sound itself is not audible.
+function startKeepAlive() {
+  if (keepAlive) {
+    if (keepAlive.ctx.state === 'suspended') keepAlive.ctx.resume();
+    return;
+  }
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.frequency.value = 20;
+    gain.gain.value = 0.001;
+    osc.connect(gain).connect(ctx.destination);
+    osc.start();
+    keepAlive = { ctx, osc };
+  } catch (err) {
+    console.warn('Keep-alive audio unavailable:', err);
+  }
+}
+
+function stopKeepAlive() {
+  if (!keepAlive) return;
+  try {
+    keepAlive.osc.stop();
+    keepAlive.ctx.close();
+  } catch (err) {
+    console.warn('Keep-alive teardown failed:', err);
+  }
+  keepAlive = null;
 }
 
 function stopAuto() {
@@ -223,12 +355,17 @@ function stopAuto() {
 }
 
 function clearAutoTimer() {
-  if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
-  if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null; }
+  autoRunning = false;
+  nextShotAt = null;
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+  if (tickWorker) { tickWorker.terminate(); tickWorker = null; }
+  document.removeEventListener('visibilitychange', onVisible);
+  window.removeEventListener('focus', onVisible);
+  stopKeepAlive();
 }
 
 function updateCountdown() {
-  const remaining = Math.max(0, autoEndTime - Date.now());
+  const remaining = Math.max(0, (nextShotAt ?? Date.now()) - Date.now());
   const m = Math.floor(remaining / 60000);
   const s = Math.floor((remaining % 60000) / 1000);
   countdown.textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
